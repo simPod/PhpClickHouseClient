@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace SimPod\ClickHouseClient\Client;
 
 use GuzzleHttp\Psr7\Message;
-use InvalidArgumentException;
 use Psr\Http\Client\ClientExceptionInterface;
 use Psr\Http\Client\ClientInterface;
 use Psr\Http\Message\RequestInterface;
@@ -36,8 +35,10 @@ use function array_values;
 use function implode;
 use function is_array;
 use function is_int;
+use function ltrim;
 use function SimPod\ClickHouseClient\absurd;
 use function sprintf;
+use function str_starts_with;
 use function uniqid;
 
 class PsrClickHouseClient implements ClickHouseClient
@@ -56,25 +57,17 @@ class PsrClickHouseClient implements ClickHouseClient
         $this->sqlFactory     = new SqlFactory($this->valueFormatter);
     }
 
-    public function executeQuery(string $query, SettingsProvider $settings = new EmptySettingsProvider()): void
-    {
-        try {
-            $this->executeRequestAndClose($query, params: [], settings: $settings);
-        } catch (UnsupportedParamType) {
-            absurd();
-        }
-    }
-
-    public function executeQueryWithParams(
+    public function executeQuery(
         string $query,
-        array $params,
         SettingsProvider $settings = new EmptySettingsProvider(),
+        array $params = [],
+        StreamInterface|null $input = null,
     ): void {
-        $this->executeRequestAndClose(
-            $this->sqlFactory->createWithParameters($query, $params),
-            params: $params,
-            settings: $settings,
-        );
+        if ($params !== []) {
+            $query = $this->sqlFactory->createWithParameters($query, $params);
+        }
+
+        $this->executeRequestAndClose($query, $params, $settings, $input);
     }
 
     public function select(
@@ -294,27 +287,18 @@ class PsrClickHouseClient implements ClickHouseClient
 
         $columnsSql = $columns === [] ? '' : sprintf('(%s)', implode(',', $columns));
 
-        $sql = <<<CLICKHOUSE
-        INSERT INTO $tableName $columnsSql $formatSql
-        CLICKHOUSE;
-
-        $request = $this->requestFactory->initRequest(
-            new RequestSettings(
-                $this->defaultSettings,
-                $settings,
-            ),
-            ['query' => $sql],
-        );
-
         try {
-            $request = $request->withBody($payload);
-        } catch (InvalidArgumentException) {
+            $this->executeRequestAndClose(
+                <<<CLICKHOUSE
+                INSERT INTO $tableName $columnsSql $formatSql
+                CLICKHOUSE,
+                params: [],
+                settings: $settings,
+                input: $payload,
+            );
+        } catch (UnsupportedParamType) {
             absurd();
         }
-
-        $this->sendHttpRequest($request, $sql, detectStreamedException: false)
-            ->getBody()
-            ->close();
     }
 
     /**
@@ -329,6 +313,7 @@ class PsrClickHouseClient implements ClickHouseClient
         array $params,
         SettingsProvider $settings,
         bool $detectStreamedException = true,
+        StreamInterface|null $input = null,
     ): ResponseInterface {
         $request = $this->requestFactory->prepareSqlRequest(
             $sql,
@@ -339,6 +324,7 @@ class PsrClickHouseClient implements ClickHouseClient
             new RequestOptions(
                 $params,
             ),
+            $input,
         );
 
         return $this->sendHttpRequest($request, $sql, $detectStreamedException);
@@ -355,11 +341,50 @@ class PsrClickHouseClient implements ClickHouseClient
         string $sql,
         array $params,
         SettingsProvider $settings,
-        bool $detectStreamedException = true,
+        StreamInterface|null $input = null,
     ): void {
-        $this->executeRequest($sql, $params, $settings, $detectStreamedException)
-            ->getBody()
-            ->close();
+        $response = $this->executeRequest($sql, $params, $settings, detectStreamedException: false, input: $input);
+        $body     = $response->getBody();
+
+        try {
+            $exceptionTag = $response->getHeaderLine('X-ClickHouse-Exception-Tag');
+            if ($exceptionTag === '') {
+                if ($input !== null) {
+                    // Older servers can send a plain exception body for an INSERT that returns no rows.
+                    $content = ltrim($body->getContents());
+                    if (str_starts_with($content, 'Code: ')) {
+                        $error = ServerError::fromResponseContent($content, $response->getStatusCode());
+                        if ($error->getCode() !== 0) {
+                            throw $error;
+                        }
+                    }
+                }
+
+                return;
+            }
+
+            $content   = '';
+            $readError = null;
+            try {
+                while (($chunk = $body->read(8192)) !== '') {
+                    $content .= $chunk;
+                }
+            } catch (RuntimeException $error) {
+                // ClickHouse can end a failed response without the final HTTP chunk.
+                $readError = $error;
+            }
+
+            $error = ServerError::fromTaggedResponseContent($content, $exceptionTag, $response->getStatusCode());
+            if ($error !== null) {
+                throw $error;
+            }
+
+            if ($readError !== null) {
+                throw $readError;
+            }
+        } finally {
+            $body->close();
+        }
     }
 
     /**
@@ -380,7 +405,7 @@ class PsrClickHouseClient implements ClickHouseClient
             $this->sqlLogger?->stopQuery($id);
         }
 
-        if ($response->getStatusCode() !== 200) {
+        if ($response->getStatusCode() !== 200 || (int) $response->getHeaderLine('X-ClickHouse-Exception-Code') !== 0) {
             $body = $response->getBody();
 
             try {
@@ -410,15 +435,14 @@ class PsrClickHouseClient implements ClickHouseClient
             }
         }
 
-        $bodyContent = $body->__toString();
-        if (
-            ServerError::bodyContainsStreamedException(
-                $bodyContent,
-                $exceptionTag,
-            )
-        ) {
+        $error = ServerError::fromTaggedResponseContent(
+            $body->__toString(),
+            $exceptionTag,
+            $response->getStatusCode(),
+        );
+        if ($error !== null) {
             try {
-                throw ServerError::fromResponseContent($bodyContent, $response->getStatusCode());
+                throw $error;
             } finally {
                 $body->close();
             }

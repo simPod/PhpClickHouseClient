@@ -131,7 +131,7 @@ final class ParamValueConverterRegistryTest extends TestCaseBase
         yield 'Tuple (array)' => ['Tuple(String, Int8)', ['k', 1], "('k',1)"];
         yield 'Tuple (array complex)' => [
             'Tuple(Tuple(UInt32, String), UInt64, UInt8)',
-            [[1, 'k'], 1 , 2],
+            [[1, 'k'], 1, 2],
             "((1,'k'),1,2)",
         ];
 
@@ -149,7 +149,7 @@ final class ParamValueConverterRegistryTest extends TestCaseBase
 
         yield 'Nested (array)' => [
             'Nested(id UUID, a String)',
-            [['084caa96-915b-449d-8fc6-0292c73d6399','1']],
+            [['084caa96-915b-449d-8fc6-0292c73d6399', '1']],
             "[('084caa96-915b-449d-8fc6-0292c73d6399','1')]",
         ];
 
@@ -332,7 +332,7 @@ final class ParamValueConverterRegistryTest extends TestCaseBase
                     [[5, 6], [7, 8]],
                 ],
                 [
-                    [[9,8], [7,6]],
+                    [[9, 8], [7, 6]],
                 ],
             ],
             '[[[(1,2),(3,4)],[(5,6),(7,8)]],[[(9,8),(7,6)]]]',

@@ -83,6 +83,8 @@ final readonly class ParamValueConverterRegistry
 
         $convertPoints = static fn (string|array $v) => is_string($v) ? $v : $formatPoints($v);
 
+        // Converters that look up another converter are methods: they read the registry when they run,
+        // not while the constructor builds it.
         /** @phpstan-var ConverterRegistry $defaultRegistry */
         $defaultRegistry = [
             'String' => self::stringConverter(),
@@ -90,16 +92,8 @@ final readonly class ParamValueConverterRegistry
 
             'UUID' => self::stringConverter(),
 
-            'Nullable' => fn (
-                mixed $v,
-                Type $type,
-                bool $nested = false,
-            ) => $this->convertWrappedValue($v, $type, $nested),
-            'LowCardinality' => fn (
-                mixed $v,
-                Type $type,
-                bool $nested = false,
-            ) => $this->convertWrappedValue($v, $type, $nested),
+            'Nullable' => $this->convertWrappedValue(...),
+            'LowCardinality' => $this->convertWrappedValue(...),
 
             'decimal' => self::decimalConverter(),
             'decimal32' => self::decimalConverter(),
@@ -147,22 +141,7 @@ final readonly class ParamValueConverterRegistry
 
             'json' => static fn (array|string $value) => is_string($value) ? $value : json_encode($value),
             'Map' => self::noopConverter(),
-            'Nested' => function (array|string $v, Type $type) {
-                if (is_string($v)) {
-                    return $v;
-                }
-
-                $types = array_map(static fn ($type) => explode(' ', trim($type))[1], $this->splitTypes($type->params));
-
-                /** @phpstan-var array<array<string>> $v */
-                return sprintf('[%s]', implode(',', array_map(
-                    fn (array $row) => sprintf('(%s)', implode(',', array_map(
-                        fn (int|string $i) => $this->get($types[$i])($row[$i], $types[$i], true),
-                        array_keys($row),
-                    ))),
-                    $v,
-                )));
-            },
+            'Nested' => $this->convertNested(...),
 
             'Float32' => self::floatConverter(),
             'Float64' => self::floatConverter(),
@@ -217,34 +196,8 @@ final readonly class ParamValueConverterRegistry
                 })($v),
             'Geometry' => self::noopConverter(),
 
-            'Array' => fn (array|string $v, Type $type) => is_string($v)
-                ? $v
-                : sprintf('[%s]', implode(
-                    ',',
-                    array_map(function (mixed $v) use ($type) {
-                        $innerType = Type::fromString($type->params);
-
-                        return $this->get($innerType)($v, $innerType, true);
-                    }, $v),
-                )),
-            'Tuple' => function (mixed $v, Type $type) {
-                if (! is_array($v)) {
-                    return $v;
-                }
-
-                $innerTypes = $this->splitTypes($type->params);
-
-                $innerExpression = implode(
-                    ',',
-                    array_map(function (int $i) use ($innerTypes, $v) {
-                        $innerType = Type::fromString($innerTypes[$i]);
-
-                        return $this->get($innerType)($v[$i], $innerType, true);
-                    }, array_keys($v)),
-                );
-
-                return '(' . $innerExpression . ')';
-            },
+            'Array' => $this->convertArray(...),
+            'Tuple' => $this->convertTuple(...),
         ];
         $this->registry = array_merge($defaultRegistry, $registry);
     }
@@ -380,10 +333,75 @@ final readonly class ParamValueConverterRegistry
     }
 
     /** @throws UnsupportedParamType */
-    private function convertWrappedValue(mixed $value, Type $type, bool $nested): mixed
+    private function convertWrappedValue(mixed $value, Type $type, bool $nested = false): mixed
     {
         $innerType = Type::fromString($type->params);
 
         return $this->get($innerType)($value, $innerType, $nested);
+    }
+
+    /**
+     * @param array<mixed>|string $v
+     *
+     * @throws UnsupportedParamType
+     */
+    private function convertNested(array|string $v, Type $type): string
+    {
+        if (is_string($v)) {
+            return $v;
+        }
+
+        $types = array_map(static fn ($type) => explode(' ', trim($type))[1], $this->splitTypes($type->params));
+
+        /** @phpstan-var array<array<string>> $v */
+        return sprintf('[%s]', implode(',', array_map(
+            fn (array $row) => sprintf('(%s)', implode(',', array_map(
+                fn (int|string $i) => $this->get($types[$i])($row[$i], $types[$i], true),
+                array_keys($row),
+            ))),
+            $v,
+        )));
+    }
+
+    /**
+     * @param array<mixed>|string $v
+     *
+     * @throws UnsupportedParamType
+     */
+    private function convertArray(array|string $v, Type $type): string
+    {
+        if (is_string($v)) {
+            return $v;
+        }
+
+        return sprintf('[%s]', implode(
+            ',',
+            array_map(function (mixed $v) use ($type) {
+                $innerType = Type::fromString($type->params);
+
+                return $this->get($innerType)($v, $innerType, true);
+            }, $v),
+        ));
+    }
+
+    /** @throws UnsupportedParamType */
+    private function convertTuple(mixed $v, Type $type): mixed
+    {
+        if (! is_array($v)) {
+            return $v;
+        }
+
+        $innerTypes = $this->splitTypes($type->params);
+
+        $innerExpression = implode(
+            ',',
+            array_map(function (int $i) use ($innerTypes, $v) {
+                $innerType = Type::fromString($innerTypes[$i]);
+
+                return $this->get($innerType)($v[$i], $innerType, true);
+            }, array_keys($v)),
+        );
+
+        return '(' . $innerExpression . ')';
     }
 }

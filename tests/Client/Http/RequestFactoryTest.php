@@ -17,6 +17,7 @@ use SimPod\ClickHouseClient\Settings\ArraySettingsProvider;
 use SimPod\ClickHouseClient\Settings\EmptySettingsProvider;
 use SimPod\ClickHouseClient\Tests\TestCaseBase;
 
+use function rawurlencode;
 use function sprintf;
 
 #[CoversClass(RequestFactory::class)]
@@ -37,8 +38,8 @@ final class RequestFactoryTest extends TestCaseBase
         $request = $requestFactory->prepareSqlRequest(
             'SELECT 1',
             new RequestSettings(
-                new ArraySettingsProvider(['max_block_size' => 1]),
-                new ArraySettingsProvider(['database' => 'database']),
+                new ArraySettingsProvider(['max_block_size' => 1, 'query' => 'SELECT 2']),
+                new ArraySettingsProvider(['database' => 'database', 'query' => 'SELECT 3']),
             ),
             new RequestOptions(
                 [],
@@ -50,14 +51,14 @@ final class RequestFactoryTest extends TestCaseBase
             $expectedUri,
             $request->getUri()->__toString(),
         );
-        self::assertStringContainsString('SELECT 1', $request->getBody()->__toString());
+        self::assertSame('SELECT 1', $request->getBody()->__toString());
     }
 
     /** @return Generator<string, array{string, string}> */
     public static function providerPrepareRequest(): Generator
     {
-        yield 'uri with query' => [
-            'http://localhost:8123?format=JSON',
+        yield 'uri with options and conflicting SQL' => [
+            'http://localhost:8123?format=JSON&%51uery=SELECT%204',
             'http://localhost:8123?format=JSON&database=database&max_block_size=1',
         ];
 
@@ -70,6 +71,49 @@ final class RequestFactoryTest extends TestCaseBase
             '',
             '?database=database&max_block_size=1',
         ];
+    }
+
+    public function testPrepareRequestWithInputUsesExplicitSqlAndBoundParameters(): void
+    {
+        $psr17Factory   = new Psr17Factory();
+        $requestFactory = new RequestFactory(
+            new ParamValueConverterRegistry(),
+            $psr17Factory,
+            $psr17Factory,
+            $psr17Factory,
+            'http://localhost:8123?query=base-sql&%71uery=encoded-base-sql&param_%76alue=base-value&session_id=a%2bb',
+        );
+
+        $sql     = 'INSERT INTO t SELECT {value:String} FROM input(\'x String\') FORMAT CSV';
+        $payload = "a%+&\0\xFF\n";
+        $input   = $psr17Factory->createStream($payload);
+        $request = $requestFactory->prepareSqlRequest(
+            $sql,
+            new RequestSettings(
+                new ArraySettingsProvider([
+                    'database' => 'test',
+                    'max_threads' => 1,
+                    'QUERY' => 'default-sql',
+                    'param_value' => 'default-value',
+                ]),
+                new ArraySettingsProvider([
+                    'max_threads' => 2,
+                    'query' => 'per-call-sql',
+                    'param_value' => 'per-call-value',
+                ]),
+            ),
+            new RequestOptions(['value' => "a b+%&=\t"]),
+            $input,
+        );
+
+        self::assertSame(
+            'session_id=a%2bb&query=' . rawurlencode($sql) . '&param_value=a%20b%2B%25%26%3D%5Ct'
+                . '&max_threads=2&database=test',
+            $request->getUri()->getQuery(),
+        );
+        self::assertFalse($request->hasHeader('Content-Type'));
+        self::assertSame($input, $request->getBody());
+        self::assertSame($payload, $request->getBody()->getContents());
     }
 
     public function testParamParsed(): void

@@ -20,12 +20,9 @@ use SimPod\ClickHouseClient\Settings\SettingsProvider;
 interface ClickHouseClient
 {
     /**
-     * @throws ClientExceptionInterface
-     * @throws ServerError
-     */
-    public function executeQuery(string $query, SettingsProvider $settings = new EmptySettingsProvider()): void;
-
-    /**
+     * Executes a statement and discards its result. If it reads input rows, pass
+     * a stream encoded in the format specified by the statement.
+     *
      * @param array<string, mixed> $params
      *
      * @throws ClientExceptionInterface
@@ -33,10 +30,11 @@ interface ClickHouseClient
      * @throws UnsupportedParamType
      * @throws UnsupportedParamValue
      */
-    public function executeQueryWithParams(
+    public function executeQuery(
         string $query,
-        array $params,
         SettingsProvider $settings = new EmptySettingsProvider(),
+        array $params = [],
+        StreamInterface|null $input = null,
     ): void;
 
     /**

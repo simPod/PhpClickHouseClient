@@ -26,6 +26,7 @@ Naming used here is the same as in ClickHouse docs.
   - [Select](#select)
   - [Select With Params](#select-with-params)
   - [Insert](#insert)
+  - [Execute a statement](#execute-a-statement)
 - [Async API](#async-api)
   - [Select](#select-1)
 - [Parameters "binding"](#parameters-binding)
@@ -212,6 +213,42 @@ Column names are read only from the first item:
 If not provided they're not passed either:
 
 `$client->insert( 'table', [[1,2]]);` generates `INSERT INTO table VALUES (1,2)`.
+
+### Execute a statement
+
+Use `executeQuery()` when you do not need a result. Pass `params:` to bind parameters and `input:` to upload
+rows in the SQL statement's `FORMAT`. You can use both, for example to filter uploaded rows before inserting them:
+
+```php
+<?php
+
+use Psr\Http\Message\StreamFactoryInterface;
+use SimPod\ClickHouseClient\Client\ClickHouseClient;
+
+/** @var ClickHouseClient $client */
+/** @var StreamFactoryInterface $streamFactory */
+$client->executeQuery(
+    <<<'CLICKHOUSE'
+    INSERT INTO events
+    SELECT a, lower(b)
+    FROM input('a UInt32, b String')
+    WHERE a >= {min:UInt32}
+    FORMAT TabSeparated
+    CLICKHOUSE,
+    params: ['min' => 2],
+    input: $streamFactory->createStream("1\tFoo\n2\tBar\n"),
+);
+```
+
+With streamed input, the SQL and any native query parameters go in the URL and the rows go in the request body.
+ClickHouse and HTTP proxies can limit URL length. For a plain `INSERT`, `insertPayload()` builds the SQL for you.
+
+If ClickHouse closes an incomplete HTTP response, the HTTP client may throw a transport error before it exposes the
+ClickHouse error message.
+
+Replace `executeQueryWithParams($sql, $params, $settings)` with `executeQuery($sql, $settings, params: $params)`.
+Implementations of `ClickHouseClient` and subclasses that override `executeQuery()` must add the optional
+`$params` and `$input` arguments.
 
 ## Async API
 

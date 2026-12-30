@@ -11,9 +11,11 @@ use Amp\Http\Client\Psr7\PsrAdapter;
 use Amp\Http\Client\Request;
 use Amp\Http\Client\Response;
 use Amp\Http\InvalidHeaderException;
+use Generator;
 use GuzzleHttp\Psr7\NoSeekStream;
 use Nyholm\Psr7\Factory\Psr17Factory;
 use PHPUnit\Framework\Attributes\CoversClass;
+use PHPUnit\Framework\Attributes\DataProvider;
 use Psr\Http\Client\ClientInterface;
 use Psr\Http\Message\RequestInterface;
 use Psr\Http\Message\ResponseInterface;
@@ -364,7 +366,7 @@ final class PsrClickHouseClientStreamedExceptionTest extends TestCaseBase
         self::assertSame(self::streamedExceptionBody(), $stream->__toString());
     }
 
-    public function testInsertPayloadClosesResponseBodyWithoutPreScanningIt(): void
+    public function testInsertPayloadClosesResponseBody(): void
     {
         $psr17Factory = new Psr17Factory();
 
@@ -405,6 +407,78 @@ final class PsrClickHouseClientStreamedExceptionTest extends TestCaseBase
         $client->insertPayload('events', new TabSeparated(), $psr17Factory->createStream("1\n"));
 
         self::assertSame(1, $httpClient->requestCount);
+    }
+
+    /** @param array<string, string> $headers */
+    #[DataProvider('provideLateExecuteQueryError')]
+    public function testLateExecuteQueryError(
+        array $headers,
+        string $responseBody,
+        bool $incomplete = false,
+        bool $hasServerError = true,
+    ): void {
+        $psr17Factory = new Psr17Factory();
+        $body         = new NoSeekStream($psr17Factory->createStream($responseBody));
+        if ($incomplete) {
+            $body = self::createStub(StreamInterface::class);
+            $body->method('read')->willReturnOnConsecutiveCalls(
+                $responseBody,
+                self::throwException(new RuntimeException('Transfer closed with outstanding read data remaining')),
+            );
+            $body->method('getContents')->willThrowException(new RuntimeException('Incomplete HTTP response'));
+        }
+
+        $response = $psr17Factory->createResponse(200)->withBody($body);
+        foreach ($headers as $name => $value) {
+            $response = $response->withHeader($name, $value);
+        }
+
+        $httpClient = self::createStub(ClientInterface::class);
+        $httpClient->method('sendRequest')->willReturn($response);
+
+        $client = new PsrClickHouseClient(
+            $httpClient,
+            new RequestFactory(
+                new ParamValueConverterRegistry(),
+                $psr17Factory,
+                $psr17Factory,
+            ),
+        );
+
+        $this->expectException($hasServerError ? ServerError::class : RuntimeException::class);
+        $this->expectExceptionCode($hasServerError ? 395 : 0);
+
+        $client->executeQuery(
+            'INSERT INTO events SELECT value FROM input(\'value UInt32\') FORMAT TabSeparated',
+            input: $psr17Factory->createStream("1\n"),
+        );
+    }
+
+    /** @return Generator<string, array{array<string, string>, string, 2?: bool, 3?: bool}> */
+    public static function provideLateExecuteQueryError(): Generator
+    {
+        yield 'error code header after progress' => [
+            ['X-ClickHouse-Exception-Code' => '395'],
+            'Query failed after the progress header was sent.',
+        ];
+
+        yield 'tagged error before a truncated connection' => [
+            ['X-ClickHouse-Exception-Tag' => 'abcdefghijklmnop'],
+            "Code: 60. DB::Exception: (UNKNOWN_TABLE)\n" . self::streamedExceptionBody(),
+            true,
+        ];
+
+        yield 'untagged error from an older server' => [
+            [],
+            'Code: 395. DB::Exception: Error while streaming. (FUNCTION_THROW_IF_VALUE_IS_NON_ZERO)',
+        ];
+
+        yield 'truncated connection without a server error' => [
+            ['X-ClickHouse-Exception-Tag' => 'abcdefghijklmnop'],
+            "1\n",
+            true,
+            false,
+        ];
     }
 
     public function testAsyncSelectThrowsServerErrorWhenOkResponseContainsStreamedException(): void
